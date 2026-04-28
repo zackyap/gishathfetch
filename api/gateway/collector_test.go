@@ -2,11 +2,9 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"mtg-price-checker-sg/gateway/util"
 
@@ -19,20 +17,21 @@ func TestInitialProxy(t *testing.T) {
 		t.Setenv("DEDICATED_PROXY_"+string(rune('0'+i)), "")
 	}
 
-	t.Run("uses leased dedicated when provided", func(t *testing.T) {
-		leased := "http://lease:1"
-		mode, proxyURL := applyInitialProxy(c, leased)
-		if mode != "dedicated" || proxyURL != leased {
-			t.Fatalf("expected dedicated leased, got mode=%q url=%q", mode, proxyURL)
+	t.Run("uses override dedicated when provided", func(t *testing.T) {
+		override := "http://override:1"
+		mode, proxyURL := applyInitialProxy(c, override)
+		if mode != "dedicated" || proxyURL != override {
+			t.Fatalf("expected dedicated override, got mode=%q url=%q", mode, proxyURL)
 		}
 	})
 
-	t.Run("picks random dedicated when no lease", func(t *testing.T) {
+	t.Run("uses round-robin dedicated when no override", func(t *testing.T) {
 		c2 := colly.NewCollector()
 		for i := 2; i <= 7; i++ {
 			t.Setenv("DEDICATED_PROXY_"+string(rune('0'+i)), "")
 		}
 		t.Setenv("DEDICATED_PROXY_1", "1.1.1.1|8080|user|pass")
+		dedicatedProxyRoundRobin.Store(0)
 		mode, proxyURL := applyInitialProxy(c2, "")
 		if mode != "dedicated" {
 			t.Fatalf("expected dedicated mode, got %q", mode)
@@ -43,93 +42,29 @@ func TestInitialProxy(t *testing.T) {
 	})
 }
 
-func TestDedicatedProxyLeasePoolAcquireRelease(t *testing.T) {
-	pool := newDedicatedProxyLeasePool()
-	proxyURLs := []string{"http://a:1", "http://b:2"}
-
-	first, ok := pool.acquire(proxyURLs)
-	if !ok || first == "" {
-		t.Fatalf("expected first acquire to succeed")
-	}
-	second, ok := pool.acquire(proxyURLs)
-	if !ok || second == "" {
-		t.Fatalf("expected second acquire to succeed")
-	}
-	if first == second {
-		t.Fatalf("expected distinct leased proxies, got duplicate %q", first)
-	}
-
-	acquired := make(chan string, 1)
-	go func() {
-		third, ok := pool.acquire(proxyURLs)
-		if ok {
-			acquired <- third
-			return
+func TestNextDedicatedProxyURLRoundRobin(t *testing.T) {
+	t.Run("cycles through urls then wraps", func(t *testing.T) {
+		for i := 1; i <= 7; i++ {
+			t.Setenv(fmt.Sprintf("DEDICATED_PROXY_%d", i), "")
 		}
-		acquired <- ""
-	}()
+		t.Setenv("DEDICATED_PROXY_1", "10.0.0.1|1111|a|b")
+		t.Setenv("DEDICATED_PROXY_2", "10.0.0.2|2222|c|d")
 
-	select {
-	case v := <-acquired:
-		t.Fatalf("expected third acquire to block before release, got %q", v)
-	case <-time.After(50 * time.Millisecond):
-		// expected: blocked
-	}
+		dedicatedProxyRoundRobin.Store(0)
 
-	pool.release(first)
-
-	select {
-	case third := <-acquired:
-		if third != first {
-			t.Fatalf("expected released proxy %q to be re-acquired, got %q", first, third)
+		u1, ok := NextDedicatedProxyURL()
+		if !ok || u1 != "http://a:b@10.0.0.1:1111" {
+			t.Fatalf("first url: ok=%v got %q", ok, u1)
 		}
-	case <-time.After(500 * time.Millisecond):
-		t.Fatalf("expected third acquire to unblock after release")
-	}
-
-	pool.release(second)
-	pool.release(first)
-}
-
-func TestLeaseDedicatedProxyURLGlobalPool(t *testing.T) {
-	for i := 1; i <= 7; i++ {
-		t.Setenv(fmt.Sprintf("DEDICATED_PROXY_%d", i), "")
-	}
-	t.Setenv("DEDICATED_PROXY_1", "10.0.0.1|1111|lease-a|secret-a")
-
-	urls := util.GetDedicatedProxyURLs()
-	if len(urls) != 1 {
-		t.Fatalf("expected 1 dedicated proxy URL, got %d (%v)", len(urls), urls)
-	}
-
-	u, release, err := LeaseDedicatedProxyURL(context.Background(), urls)
-	if err != nil {
-		t.Fatalf("first lease: %v", err)
-	}
-	if u != urls[0] {
-		t.Fatalf("expected leased url %q, got %q", urls[0], u)
-	}
-
-	ctxWait, cancelWait := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancelWait()
-	_, _, errBlocked := LeaseDedicatedProxyURL(ctxWait, urls)
-	if errBlocked == nil {
-		t.Fatalf("expected second lease to fail while first is held")
-	}
-	if !errors.Is(errBlocked, context.DeadlineExceeded) {
-		t.Fatalf("expected deadline exceeded, got %v", errBlocked)
-	}
-
-	release()
-
-	u2, release2, err2 := LeaseDedicatedProxyURL(context.Background(), urls)
-	if err2 != nil {
-		t.Fatalf("after release: %v", err2)
-	}
-	if u2 != urls[0] {
-		t.Fatalf("expected same url after release, got %q", u2)
-	}
-	release2()
+		u2, ok := NextDedicatedProxyURL()
+		if !ok || u2 != "http://c:d@10.0.0.2:2222" {
+			t.Fatalf("second url: ok=%v got %q", ok, u2)
+		}
+		u3, ok := NextDedicatedProxyURL()
+		if !ok || u3 != u1 {
+			t.Fatalf("expected wrap to first url, ok=%v got %q want %q", ok, u3, u1)
+		}
+	})
 }
 
 func TestDedicatedProxyURLHelpers(t *testing.T) {

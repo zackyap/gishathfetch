@@ -9,30 +9,12 @@ import (
 	"strings"
 
 	"mtg-price-checker-sg/gateway"
-	"mtg-price-checker-sg/gateway/util"
-	"mtg-price-checker-sg/pkg/config"
 )
 
 func searchByStorefrontAPI(ctx context.Context, scrapVariant int, storeName, baseURL, shopifyDomain, searchStr string) ([]gateway.Card, error) {
-	proxyURLs := util.GetDedicatedProxyURLs()
-	if len(proxyURLs) == 0 {
+	proxyURL, ok := gateway.NextDedicatedProxyURL()
+	if !ok {
 		return nil, fmt.Errorf("no dedicated proxy configured for binderpos storefront api")
-	}
-
-	var proxyURL string
-	if config.UseLeasedDedicatedProxy {
-		leasedURL, release, err := gateway.LeaseDedicatedProxyURL(ctx, proxyURLs)
-		if err != nil {
-			return nil, fmt.Errorf("dedicated proxy lease for binderpos storefront api: %w", err)
-		}
-		defer release()
-		proxyURL = leasedURL
-	} else {
-		u, ok := gateway.RandomDedicatedProxyURL()
-		if !ok {
-			return nil, fmt.Errorf("no dedicated proxy configured for binderpos storefront api")
-		}
-		proxyURL = u
 	}
 
 	client, err := newHTTPClientWithProxyURL(proxyURL)

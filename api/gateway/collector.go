@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
@@ -10,6 +9,7 @@ import (
 	"mtg-price-checker-sg/pkg/config"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gocolly/colly/v2"
 )
@@ -31,121 +31,19 @@ func RandomBrowserUserAgent() string {
 	return browserUserAgents[rand.IntN(len(browserUserAgents))]
 }
 
-var dedicatedProxyLeases = newDedicatedProxyLeasePool()
+var dedicatedProxyRoundRobin atomic.Uint64
 
-type dedicatedProxyLeasePool struct {
-	mu    sync.Mutex
-	cond  *sync.Cond
-	inUse map[string]bool
-}
-
-func newDedicatedProxyLeasePool() *dedicatedProxyLeasePool {
-	pool := &dedicatedProxyLeasePool{
-		inUse: make(map[string]bool),
-	}
-	pool.cond = sync.NewCond(&pool.mu)
-	return pool
-}
-
-func (p *dedicatedProxyLeasePool) acquire(proxyURLs []string) (string, bool) {
-	if len(proxyURLs) == 0 {
+// NextDedicatedProxyURL returns the next dedicated proxy URL in global round-robin order over
+// util.GetDedicatedProxyURLs(). After the last URL, rotation continues from the first.
+func NextDedicatedProxyURL() (string, bool) {
+	urls := util.GetDedicatedProxyURLs()
+	if len(urls) == 0 {
 		return "", false
 	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	for {
-		if proxyURL, ok := p.tryAcquireLocked(proxyURLs); ok {
-			return proxyURL, true
-		}
-		p.cond.Wait()
-	}
-}
-
-// tryAcquireLocked picks a free dedicated proxy in random order among proxyURLs.
-// Caller must hold p.mu.
-func (p *dedicatedProxyLeasePool) tryAcquireLocked(proxyURLs []string) (string, bool) {
-	for _, idx := range rand.Perm(len(proxyURLs)) {
-		proxyURL := proxyURLs[idx]
-		if proxyURL == "" {
-			continue
-		}
-		if !p.inUse[proxyURL] {
-			p.inUse[proxyURL] = true
-			return proxyURL, true
-		}
-	}
-	return "", false
-}
-
-// acquireCtx is like acquire but returns when ctx is cancelled or timed out if no slot is available.
-func (p *dedicatedProxyLeasePool) acquireCtx(ctx context.Context, proxyURLs []string) (string, error) {
-	if len(proxyURLs) == 0 {
-		return "", errors.New("no dedicated proxy URLs")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-
-	stop := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			p.mu.Lock()
-			p.cond.Broadcast()
-			p.mu.Unlock()
-		case <-stop:
-		}
-	}()
-	defer close(stop)
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	for {
-		if proxyURL, ok := p.tryAcquireLocked(proxyURLs); ok {
-			return proxyURL, nil
-		}
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		p.cond.Wait()
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-	}
-}
-
-func (p *dedicatedProxyLeasePool) release(proxyURL string) {
-	if proxyURL == "" {
-		return
-	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if p.inUse[proxyURL] {
-		delete(p.inUse, proxyURL)
-		p.cond.Signal()
-	}
-}
-
-// LeaseDedicatedProxyURL acquires one free dedicated proxy URL from proxyURLs, trying URLs in a
-// random order until one is available. The caller must invoke release exactly once when finished.
-// If ctx is cancelled or times out before a slot is available, err is non-nil and release is a no-op.
-func LeaseDedicatedProxyURL(ctx context.Context, proxyURLs []string) (leasedURL string, release func(), err error) {
-	if len(proxyURLs) == 0 {
-		return "", func() {}, errors.New("no dedicated proxy URLs")
-	}
-	leasedURL, err = dedicatedProxyLeases.acquireCtx(ctx, proxyURLs)
-	if err != nil {
-		return "", func() {}, err
-	}
-	u := leasedURL
-	return leasedURL, func() {
-		dedicatedProxyLeases.release(u)
-	}, nil
+	n := uint64(len(urls))
+	seq := dedicatedProxyRoundRobin.Add(1)
+	idx := (seq - 1) % n
+	return urls[idx], true
 }
 
 // Collector constructors and top-level configuration.
@@ -153,7 +51,7 @@ func NewOptimizedCollector(ctx context.Context) *colly.Collector {
 	c := colly.NewCollector(
 		colly.StdlibContext(ctx),
 	)
-	configureRequestOptimizations(c, false)
+	configureRequestOptimizations(c)
 	return c
 }
 
@@ -161,7 +59,7 @@ func NewOptimizedCollectorNoRetry(ctx context.Context) *colly.Collector {
 	c := colly.NewCollector(
 		colly.StdlibContext(ctx),
 	)
-	configureRequestOptimizations(c, false)
+	configureRequestOptimizations(c)
 	return c
 }
 
@@ -169,7 +67,7 @@ func NewOptimizedCollectorNoRetryDirect(ctx context.Context) *colly.Collector {
 	c := colly.NewCollector(
 		colly.StdlibContext(ctx),
 	)
-	configureRequestOptimizations(c, false)
+	configureRequestOptimizations(c)
 	forceCollectorDirectProxy(c)
 	return c
 }
@@ -178,16 +76,16 @@ func NewOptimizedCollectorForBinderpos(ctx context.Context) *colly.Collector {
 	c := colly.NewCollector(
 		colly.StdlibContext(ctx),
 	)
-	configureRequestOptimizations(c, config.UseLeasedDedicatedProxy)
+	configureRequestOptimizations(c)
 	return c
 }
 
 func ConfigureRequestOptimizations(c *colly.Collector) {
-	configureRequestOptimizations(c, false)
+	configureRequestOptimizations(c)
 }
 
 func ConfigureRequestOptimizationsNoRetry(c *colly.Collector) {
-	configureRequestOptimizations(c, false)
+	configureRequestOptimizations(c)
 }
 
 func forceCollectorDirectProxy(c *colly.Collector) {
@@ -202,13 +100,10 @@ func forceCollectorDirectProxy(c *colly.Collector) {
 }
 
 // Core request optimization pipeline. Gateway colly requests do not retry; each lookup is a single attempt.
-func configureRequestOptimizations(c *colly.Collector, enforceDedicatedProxyLease bool) {
+func configureRequestOptimizations(c *colly.Collector) {
 	applyCollectorDefaults(c)
 
-	leasedDedicatedProxyURL, releaseDedicatedProxy := leaseDedicatedProxyIfNeeded(enforceDedicatedProxyLease)
-	registerRequestHandler(c, leasedDedicatedProxyURL)
-	registerScrapedHandler(c, releaseDedicatedProxy)
-	registerNoRetryErrorHandler(c, releaseDedicatedProxy)
+	registerRequestHandler(c)
 }
 
 // Base collector defaults used by all optimized collectors.
@@ -217,37 +112,17 @@ func applyCollectorDefaults(c *colly.Collector) {
 	c.SetRequestTimeout(config.PerSiteTimeout)
 }
 
-// Dedicated proxy lease lifecycle helpers.
-func leaseDedicatedProxyIfNeeded(enforceDedicatedProxyLease bool) (string, func()) {
-	var leasedDedicatedProxyURL string
-	releaseLeasedDedicatedProxy := func() {}
-	if enforceDedicatedProxyLease && config.UseProxy && config.UseLeasedDedicatedProxy {
-		if proxyURL, ok := dedicatedProxyLeases.acquire(util.GetDedicatedProxyURLs()); ok {
-			leasedDedicatedProxyURL = proxyURL
-			releaseLeasedDedicatedProxy = func() {
-				dedicatedProxyLeases.release(proxyURL)
-			}
-		}
-	}
-	var releaseOnce sync.Once
-	releaseDedicatedProxy := func() {
-		releaseOnce.Do(releaseLeasedDedicatedProxy)
-	}
-
-	return leasedDedicatedProxyURL, releaseDedicatedProxy
-}
-
 // applyInitialProxy configures the transport for the first and only request for this collector, mirroring
 // the prior "initial attempt" proxy policy without any follow-up attempts.
-func applyInitialProxy(c *colly.Collector, leasedDedicatedProxyURL string) (string, string) {
+func applyInitialProxy(c *colly.Collector, overrideDedicatedProxyURL string) (string, string) {
 	if !config.UseProxy {
 		return clearProxy(c)
 	}
-	if leasedDedicatedProxyURL != "" {
-		c.SetProxy(leasedDedicatedProxyURL)
-		return "dedicated", leasedDedicatedProxyURL
+	if overrideDedicatedProxyURL != "" {
+		c.SetProxy(overrideDedicatedProxyURL)
+		return "dedicated", overrideDedicatedProxyURL
 	}
-	if proxyURL, ok := randomDedicatedProxyURL(""); ok {
+	if proxyURL, ok := NextDedicatedProxyURL(); ok {
 		c.SetProxy(proxyURL)
 		return "dedicated", proxyURL
 	}
@@ -255,8 +130,8 @@ func applyInitialProxy(c *colly.Collector, leasedDedicatedProxyURL string) (stri
 }
 
 // Colly callback registration helpers.
-func registerRequestHandler(c *colly.Collector, leasedDedicatedProxyURL string) {
-	initialProxyMode, initialProxyURL := applyInitialProxy(c, leasedDedicatedProxyURL)
+func registerRequestHandler(c *colly.Collector) {
+	initialProxyMode, initialProxyURL := applyInitialProxy(c, "")
 	c.OnRequest(func(r *colly.Request) {
 		if r == nil || r.URL == nil {
 			return
@@ -286,18 +161,6 @@ func seedProxyContextIfMissing(ctx *colly.Context, initialProxyMode, initialProx
 
 	ctx.Put("last_proxy_mode", initialProxyMode)
 	ctx.Put("last_proxy_url", initialProxyURL)
-}
-
-func registerScrapedHandler(c *colly.Collector, releaseDedicatedProxy func()) {
-	c.OnScraped(func(_ *colly.Response) {
-		releaseDedicatedProxy()
-	})
-}
-
-func registerNoRetryErrorHandler(c *colly.Collector, releaseDedicatedProxy func()) {
-	c.OnError(func(_ *colly.Response, _ error) {
-		releaseDedicatedProxy()
-	})
 }
 
 // VisitWithProxyInfo wraps collector visit errors with the selected proxy context.
@@ -334,46 +197,6 @@ func VisitWithProxyInfo(c *colly.Collector, targetURL string) error {
 func clearProxy(c *colly.Collector) (string, string) {
 	c.SetProxyFunc(nil)
 	return "direct", ""
-}
-
-// RandomDedicatedProxyURL picks one configured dedicated proxy uniformly at random.
-func RandomDedicatedProxyURL() (string, bool) {
-	return randomDedicatedProxyURL("")
-}
-
-func randomDedicatedProxyURL(avoidProxyURL string) (string, bool) {
-	dedicatedProxies := util.GetDedicatedProxy()
-	valid := make([]util.DedicatedProxy, 0, len(dedicatedProxies))
-	for _, proxy := range dedicatedProxies {
-		if proxy.Host == "" || proxy.Port == "" {
-			continue
-		}
-		valid = append(valid, proxy)
-	}
-	if len(valid) == 0 {
-		return "", false
-	}
-
-	candidates := valid
-	if avoidProxyURL != "" && len(valid) > 1 {
-		filtered := make([]util.DedicatedProxy, 0, len(valid))
-		for _, p := range valid {
-			proxyURL, ok := util.BuildDedicatedProxyURL(p)
-			if !ok {
-				continue
-			}
-			if proxyURL != avoidProxyURL {
-				filtered = append(filtered, p)
-			}
-		}
-		if len(filtered) > 0 {
-			candidates = filtered
-		}
-	}
-
-	p := candidates[rand.IntN(len(candidates))]
-	proxyURL, ok := util.BuildDedicatedProxyURL(p)
-	return proxyURL, ok
 }
 
 func formatProxyContext(mode, proxyURL string) string {
